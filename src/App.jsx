@@ -384,13 +384,19 @@ function Dashboard({ d, settings }) {
     </div>
     {low.length > 0 && <div className="warn">Low balance: {low.map(r => `${r.name} (${K(r.bal)})`).join(", ")}</div>}
     <div className="grid">
-      {d.rows.map(r => (
-        <div className="card" key={r.id}>
-          <div className="row" style={{ justifyContent: "space-between" }}><span><i className="dot" style={{ background: r.color }} />{r.name}</span><b>{K(r.bal)}</b></div>
-          <div className="mute"><Net r={r} /></div>
-          <div className="bar"><i style={{ width: Math.min(100, r.spent ? (r.spent / Math.max(r.alloc + r.tin - r.tout, 0.01)) * 100 : 0) + "%", background: r.color }} /></div>
-        </div>
-      ))}
+            {d.rows.map(r => {
+        const funded = r.alloc + r.tin - r.tout;
+        const used = funded > 0 ? (r.spent / funded) * 100 : r.spent > 0 || r.bal < 0 ? 100 : 0;
+        const health = used >= 85 ? "#dc2626" : used >= 60 ? "#f59e0b" : "#16a34a";
+        return (
+          <div className="card" key={r.id}>
+            <div className="row" style={{ justifyContent: "space-between" }}><span><i className="dot" style={{ background: r.color }} />{r.name}</span><b>{K(r.bal)}</b></div>
+            <div className="mute"><Net r={r} /></div>
+            <div className="bar"><i style={{ width: Math.min(100, used) + "%", background: health }} /></div>
+            <div className="mute" style={{ marginTop: 6, color: health }}>{Math.round(used)}% used</div>
+          </div>
+        );
+      })}
       {!d.rows.length && <div className="card mute">No envelopes yet. Create one from the Envelopes tab.</div>}
     </div>
     {settings.showChart && d.rows.length > 0 && (

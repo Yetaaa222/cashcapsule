@@ -298,8 +298,17 @@ function Shell({ user }) {
         <main>{error && <div className="warn" role="alert">{error}</div>}<div className="page" key={page}><Page d={d} go={setPage} settings={settings} user={user} /></div></main>
         <QuickAdd d={d} />
       </div>
-      <dialog ref={dlg} className="modal" aria-labelledby="dlg-title" closedby="any" onClose={() => setModal(null)}>
-        {modal && <><h1 id="dlg-title">{modal.title}</h1>{modal.node}</>}
+      <dialog ref={dlg} className="modal" aria-labelledby="dlg-title" onClose={() => setModal(null)}
+        onClick={e => {
+          if (e.target !== e.currentTarget) return;
+          const r = e.currentTarget.getBoundingClientRect();
+          const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          if (outside) setModal(null);
+        }}>
+        {modal && <>
+          <button type="button" className="x" aria-label="Close" onClick={() => setModal(null)}>✕</button>
+          <h1 id="dlg-title">{modal.title}</h1>{modal.node}
+        </>}
       </dialog>
     </UI.Provider>
   );

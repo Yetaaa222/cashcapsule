@@ -151,3 +151,15 @@ html[data-theme="dark"] .savebar{background:rgba(11,17,32,.92)}
 
 .modal .x{position:absolute;top:12px;right:12px;width:40px;height:40px;border:0;background:none;color:var(--mute);font-size:18px;cursor:pointer}
 .modal h1{padding-right:36px}
+
+/* sign-in page */
+.login{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;padding:24px 12px}
+.login-logo{width:136px;height:auto}
+.login-card{width:min(384px,100%);padding:28px 24px;text-align:center}
+.login-card h2{font-size:20px;margin-bottom:8px}
+.login-card > .mute:first-of-type{margin:0 0 24px}
+.login-card label{text-align:left}
+.pw-head{display:flex;justify-content:space-between;align-items:center;font-size:14px;font-weight:500}
+.wide{width:100%;min-height:48px;font-weight:600}
+.link{border:0;background:none;padding:0;color:var(--brand);font-weight:600;font-size:13px;cursor:pointer}
+.link:hover{text-decoration:underline}

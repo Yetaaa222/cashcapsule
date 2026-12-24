@@ -179,27 +179,35 @@ function TransferForm({ rows }) {
 /* ---------- Auth ---------- */
 function Login() {
   const [email, setEmail] = useState(""), [pw, setPw] = useState(""), [mode, setMode] = useState("in"), [err, setErr] = useState("");
-  const go = async e => {
-    e.preventDefault();
-    try { await (mode === "in" ? signInWithEmailAndPassword : createUserWithEmailAndPassword)(auth, email, pw); }
-    catch (x) { setErr(clean(x)); }
+  const signIn = mode === "in";
+  const run = async fn => {
+    setErr("");
+    try { await fn(); } catch (x) { setErr(clean(x)); }
   };
-  const reset = async () => {
+  const go = e => {
+    e.preventDefault();
+    run(() => (signIn ? signInWithEmailAndPassword : createUserWithEmailAndPassword)(auth, email, pw));
+  };
+  const reset = () => {
     if (!email) return setErr("Enter your email first.");
-    try { await sendPasswordResetEmail(auth, email); setErr("If that account exists, a reset link is on its way."); }
-    catch (x) { setErr(clean(x)); }
+    run(async () => { await sendPasswordResetEmail(auth, email); setErr("If that account exists, a reset link is on its way."); });
   };
   return (
-    <div className="center"><form className="card auth page" onSubmit={go}>
-      <img className="logo" src={logo} alt="Mwata" style={{ margin: "0 0 20px", width: 160 }} />
-      <label className="f">Email<input type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required /></label>
-      <label className="f">Password<input type="password" autoComplete={mode === "in" ? "current-password" : "new-password"} minLength={6} value={pw} onChange={e => setPw(e.target.value)} required /></label>
-      {err && <p className="err">{err}</p>}
-      <button className="btn pri" style={{ width: "100%" }}>{mode === "in" ? "Sign in" : "Create account"}</button>
-      {mode === "in" && <button type="button" className="btn sm" style={{ width: "100%", marginTop: 8 }} onClick={reset}>Forgot password?</button>}
-      <p className="mute" style={{ textAlign: "center", cursor: "pointer" }} onClick={() => setMode(mode === "in" ? "up" : "in")}>
-        {mode === "in" ? "New here? Create an account" : "Have an account? Sign in"}</p>
-    </form></div>
+    <div className="login">
+      <img className="login-logo" src={logo} alt="Mwata" />
+      <form className="card login-card page" onSubmit={go}>
+        <h2>{signIn ? "Sign in to your account" : "Create your account"}</h2>
+        <p className="mute">{signIn ? "Sign in to your Mwata account to get started." : "Set up your Mwata account to get started."}</p>
+        <label className="f">Email<input type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required /></label>
+        <div className="pw-head"><label htmlFor="pw">Password</label>{signIn && <button type="button" className="link" onClick={reset}>Forgot password?</button>}</div>
+        <label className="f"><input id="pw" type="password" autoComplete={signIn ? "current-password" : "new-password"} minLength={6} value={pw} onChange={e => setPw(e.target.value)} required /></label>
+        {err && <p className="err">{err}</p>}
+        <button className="btn pri wide">{signIn ? "Sign in" : "Create account"}</button>
+        <p className="mute">{signIn ? "New to Mwata? " : "Have an account? "}
+          <button type="button" className="link" onClick={() => setMode(signIn ? "up" : "in")}>{signIn ? "Create an account" : "Sign in"}</button></p>
+      </form>
+      <p className="mute">One Mwata account for every Mwata product.</p>
+    </div>
   );
 }
 

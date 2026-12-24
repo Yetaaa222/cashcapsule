@@ -8,5 +8,15 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600;700&display=swap" rel="stylesheet" />
   </head>
+  <script>
+  function showErr(m) {
+    var p = document.createElement("pre");
+    p.style.cssText = "white-space:pre-wrap;padding:16px;color:#b00;background:#fff";
+    p.textContent = m;
+    document.documentElement.appendChild(p);
+  }
+  window.addEventListener("error", function (e) { showErr(e.message || "Failed to load: " + (e.target.src || e.target.href)); }, true);
+  window.addEventListener("unhandledrejection", function (e) { showErr(String(e.reason)); });
+</script>
   <body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body>
 </html>

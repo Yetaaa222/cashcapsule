@@ -3,7 +3,7 @@ import logoUrl from "./logo.png";
 const MONEY = ["Amount", "Allocated", "Transferred in", "Transferred out", "Spent", "Balance"];
 const BRAND = "FF031538";
 
-// sheets: [{ name, title, header, rows }]
+
 export async function downloadExcel(filename, sheets, symbol) {
   const { default: ExcelJS } = await import("exceljs"); // loaded only when exporting
   const blob = await (await fetch(logoUrl)).blob();

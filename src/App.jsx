@@ -7,125 +7,177 @@ import logo from "./logo.png";
 import { downloadExcel } from "./exportExcel";
 
 const { collection, doc, getDocs, onSnapshot } = fs;
-const report = x => window.dispatchEvent(new CustomEvent("app-error", { detail: x.message }));
-// saves don't wait for the server; failures show in a banner
-const later = fn => (...args) => { fn(...args).catch(report); return Promise.resolve(); };
-const addDoc = later(fs.addDoc), updateDoc = later(fs.updateDoc), deleteDoc = later(fs.deleteDoc), setDoc = later(fs.setDoc);
 
-const UI = createContext();
+const reportError = error => {
+  console.error(error);
+  const detail = error.code ? "Couldn't load or save your data. Check your connection and try again." : error.message;
+  window.dispatchEvent(new CustomEvent("app-error", { detail }));
+};
+
+// Writes don't wait for the server; failures show up in a banner instead
+const inBackground = write => (...args) => {
+  write(...args).catch(reportError);
+  return Promise.resolve();
+};
+const addDoc = inBackground(fs.addDoc);
+const updateDoc = inBackground(fs.updateDoc);
+const deleteDoc = inBackground(fs.deleteDoc);
+const setDoc = inBackground(fs.setDoc);
+
+const AppContext = createContext();
 const NAV = { start: "Get Started", dashboard: "Dashboard", envelopes: "Envelopes", income: "Income", expenses: "Expenses", settings: "Settings" };
 const DEFAULT_NAV = Object.keys(NAV);
+const COLLECTIONS = ["envelopes", "income", "expenses", "transfers"];
 const COLORS = ["#377DFF", "#7C3AED", "#EC4899", "#F59E0B", "#10B981", "#06B6D4", "#EF4444", "#64748B"];
 const COLOR_NAMES = ["Blue", "Purple", "Pink", "Amber", "Green", "Cyan", "Red", "Slate"];
 const CURRENCIES = { ZMW: "Zambian kwacha", USD: "US dollar", ZAR: "South African rand", GBP: "British pound", EUR: "Euro", BWP: "Botswana pula", MWK: "Malawian kwacha", TZS: "Tanzanian shilling", KES: "Kenyan shilling", CNY: "Chinese yuan" };
-const makeMoney = c => new Intl.NumberFormat("en-ZM", { style: "currency", currency: c, currencyDisplay: "narrowSymbol", minimumFractionDigits: 2, maximumFractionDigits: 2 });
-let money = makeMoney("ZMW");
-const setCurrency = c => { money = makeMoney(CURRENCIES[c] ? c : "ZMW"); };
-const symbol = () => money.formatToParts(0).find(p => p.type === "currency").value;
-const K = n => money.format(Number(n || 0));
+
+const createFormatter = currency => new Intl.NumberFormat("en-ZM", { style: "currency", currency, currencyDisplay: "narrowSymbol", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+let formatter = createFormatter("ZMW");
+const setCurrency = code => { formatter = createFormatter(CURRENCIES[code] ? code : "ZMW"); };
+const currencyCode = () => formatter.resolvedOptions().currency;
+const currencySymbol = () => formatter.formatToParts(0).find(part => part.type === "currency").value;
+const formatMoney = amount => formatter.format(Number(amount || 0));
+
+// en-CA gives YYYY-MM-DD in local time
 const today = () => new Date().toLocaleDateString("en-CA");
-const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
-const col = (uid, n) => collection(db, "users", uid, n);
-const ref = (uid, n, id) => doc(db, "users", uid, n, id);
-const clean = x => x.message.replace("Firebase: ", "");
-const currencyCode = () => money.resolvedOptions().currency;
+const sum = (items, getValue) => items.reduce((total, item) => total + getValue(item), 0);
+const userCollection = (uid, name) => collection(db, "users", uid, name);
+const userDoc = (uid, name, id) => doc(db, "users", uid, name, id);
+const settingsDoc = uid => doc(db, "users", uid, "meta", "settings");
 
-const TITLES = { income: "Income Report", expenses: "Expense Report", envelopes: "Envelope Report" };
-let owner = "";
-const titled = t => (owner ? `${t} - ${owner}` : t);
+const authErrorMessage = error => ({
+  "auth/invalid-credential": "Incorrect email or password.",
+  "auth/wrong-password": "Incorrect email or password.",
+  "auth/user-not-found": "Incorrect email or password.",
+  "auth/email-already-in-use": "Couldn't create the account. Try signing in or resetting your password.",
+  "auth/invalid-email": "Enter a valid email address.",
+  "auth/weak-password": "Choose a stronger password.",
+  "auth/too-many-requests": "Too many attempts. Please wait a while and try again.",
+  "auth/network-request-failed": "No connection. Check your internet and try again.",
+}[error.code] || "Something went wrong. Please try again.");
+
+const REPORT_TITLES = { income: "Income Report", expenses: "Expense Report", envelopes: "Envelope Report" };
+let ownerName = "";
+const withOwner = title => (ownerName ? `${title} - ${ownerName}` : title);
+
 const exportSheet = (kind, header, rows) =>
-  downloadExcel(kind, [{ name: TITLES[kind], title: titled(TITLES[kind]), header, rows }], symbol())
-    .catch(x => console.error("Export failed", x));
+  downloadExcel(kind, [{ name: REPORT_TITLES[kind], title: withOwner(REPORT_TITLES[kind]), header, rows }], currencySymbol())
+    .catch(error => console.error("Export failed", error));
 
-function exportSummary(d, settings) {
+function exportSummary(budget, settings) {
   const code = currencyCode();
-  const byId = Object.fromEntries(d.rows.map(r => [r.id, r.name]));
-  const sheet = (name, header, rows) => ({ name, title: titled(`${name} Report`), header, rows });
-  const newest = list => [...list].sort((a, b) => b.date.localeCompare(a.date));
-  const expenseRow = x => [x.date, x.description, byId[x.envelopeId] || "Deleted envelope", +x.amount];
-  const status = d.rows.map(r => {
-    const funded = r.alloc + r.tin - r.tout;
-    const used = funded > 0 ? Math.round((r.spent / funded) * 100) : 0;
-    const low = settings.lowPct > 0 && funded > 0 && r.bal < (funded * settings.lowPct) / 100;
-    return [r.name, r.alloc, r.spent, r.bal, used, r.bal < 0 ? "Overspent" : low ? "Low balance" : "OK"];
+  const envelopeNames = Object.fromEntries(budget.rows.map(row => [row.id, row.name]));
+  const envelopeName = id => envelopeNames[id] || "Deleted envelope";
+  const sheet = (name, header, rows) => ({ name, title: withOwner(`${name} Report`), header, rows });
+  const newestFirst = list => [...list].sort((a, b) => b.date.localeCompare(a.date));
+  const expenseRow = expense => [expense.date, expense.description, envelopeName(expense.envelopeId), +expense.amount];
+
+  const statusRows = budget.rows.map(row => {
+    const funded = row.alloc + row.tin - row.tout;
+    const used = funded > 0 ? Math.round((row.spent / funded) * 100) : 0;
+    const isLow = settings.lowPct > 0 && funded > 0 && row.bal < (funded * settings.lowPct) / 100;
+    return [row.name, row.alloc, row.spent, row.bal, used, row.bal < 0 ? "Overspent" : isLow ? "Low balance" : "OK"];
   });
+
   return downloadExcel("cash-capsule-summary", [
     sheet("Overview", ["Item", "Amount", "Currency"], [
-      ["Income pool", d.pool, code], ["Total spent", d.spent, code],
-      ["Remaining", d.pool - d.spent, code], ["Carried over", d.carried, code],
+      ["Income pool", budget.pool, code],
+      ["Total spent", budget.spent, code],
+      ["Remaining", budget.pool - budget.spent, code],
+      ["Carried over", budget.carried, code],
     ]),
-    sheet("Envelope Status", ["Envelope", "Available", "Spent", "Balance", "Used %", "Status"], status),
-    sheet("Recent Expenses", ["Date", "Description", "Envelope", "Amount"], newest(d.expenses).slice(0, 5).map(expenseRow)),
-    sheet("Transfers", ["Date", "From", "To", "Amount"], newest(d.transfers).map(t => [t.date, byId[t.from] || "Deleted envelope", byId[t.to] || "Deleted envelope", t.amount])),
-    sheet("Income", ["Date", "Source", "Amount"], newest(d.income).map(i => [i.date, i.source, +i.amount])),
-    sheet("All Expenses", ["Date", "Description", "Envelope", "Amount"], newest(d.expenses).map(expenseRow)),
-  ], symbol()).catch(x => console.error("Export failed", x));
+    sheet("Envelope Status", ["Envelope", "Available", "Spent", "Balance", "Used %", "Status"], statusRows),
+    sheet("Recent Expenses", ["Date", "Description", "Envelope", "Amount"], newestFirst(budget.expenses).slice(0, 5).map(expenseRow)),
+    sheet("Transfers", ["Date", "From", "To", "Amount"], newestFirst(budget.transfers).map(t => [t.date, envelopeName(t.from), envelopeName(t.to), t.amount])),
+    sheet("Income", ["Date", "Source", "Amount"], newestFirst(budget.income).map(entry => [entry.date, entry.source, +entry.amount])),
+    sheet("All Expenses", ["Date", "Description", "Envelope", "Amount"], newestFirst(budget.expenses).map(expenseRow)),
+  ], currencySymbol()).catch(error => console.error("Export failed", error));
 }
 
-const periodStart = day => {
-  const n = new Date();
-  return new Date(n.getFullYear(), n.getMonth() - (n.getDate() < day ? 1 : 0), day).toLocaleDateString("en-CA");
+// Before the start day, we're still in the month that began last calendar month
+const periodStart = startDay => {
+  const now = new Date();
+  const monthsBack = now.getDate() < startDay ? 1 : 0;
+  return new Date(now.getFullYear(), now.getMonth() - monthsBack, startDay).toLocaleDateString("en-CA");
 };
 
 async function wipeData(uid) {
   if (!navigator.onLine) throw new Error("Connect to the internet first.");
-  for (const n of ["envelopes", "income", "expenses", "transfers"]) {
-    const snap = await getDocs(col(uid, n));
-    await Promise.all(snap.docs.map(x => fs.deleteDoc(x.ref)));
+  for (const name of COLLECTIONS) {
+    const snapshot = await getDocs(userCollection(uid, name));
+    await Promise.all(snapshot.docs.map(docSnap => fs.deleteDoc(docSnap.ref)));
   }
 }
-const mustType = v => { if (v.confirm !== "DELETE") throw new Error("Type DELETE in capitals to confirm."); };
 
-function useCol(uid, name) {
+const requireDeleteConfirmation = values => {
+  if (values.confirm !== "DELETE") throw new Error("Type DELETE in capitals to confirm.");
+};
+
+function useUserCollection(uid, name) {
   const [rows, setRows] = useState([]);
-  useEffect(() => onSnapshot(col(uid, name), s => setRows(s.docs.map(d => ({ id: d.id, ...d.data() }))), report), [uid, name]);
+  useEffect(() => onSnapshot(
+    userCollection(uid, name),
+    snapshot => setRows(snapshot.docs.map(d => ({ id: d.id, ...d.data() }))),
+    reportError
+  ), [uid, name]);
   return rows;
 }
 
-function usePage() {
-  const get = () => (NAV[location.hash.slice(1)] ? location.hash.slice(1) : "dashboard");
-  const [page, set] = useState(get);
+function useHashPage() {
+  const readHash = () => (NAV[location.hash.slice(1)] ? location.hash.slice(1) : "dashboard");
+  const [page, setPage] = useState(readHash);
   useEffect(() => {
-    const on = () => set(get());
-    window.addEventListener("hashchange", on);
-    return () => window.removeEventListener("hashchange", on);
+    const onHashChange = () => setPage(readHash());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
-  return [page, k => { location.hash = k; }];
+  return [page, key => { location.hash = key; }];
 }
 
 function useAppError() {
   const [error, setError] = useState("");
   useEffect(() => {
-    const show = e => setError(e.detail);
-    window.addEventListener("app-error", show);
-    return () => window.removeEventListener("app-error", show);
+    const showError = event => setError(event.detail);
+    window.addEventListener("app-error", showError);
+    return () => window.removeEventListener("app-error", showError);
   }, []);
   return error;
 }
 
-/* ---------- Modals ---------- */
+/* Modals */
+
 function FormBody({ fields, initial = {}, submitLabel = "Save", onSubmit }) {
-  const { close } = useContext(UI);
-  const [v, setV] = useState(() => Object.fromEntries(fields.map(f => [f.k, initial[f.k] ?? f.def ?? ""])));
+  const { close } = useContext(AppContext);
+  const [values, setValues] = useState(() => Object.fromEntries(fields.map(f => [f.k, initial[f.k] ?? f.def ?? ""])));
   const [err, setErr] = useState(""), [busy, setBusy] = useState(false);
-  const go = async e => {
+  const setValue = (key, value) => setValues({ ...values, [key]: value });
+
+  const handleSubmit = async e => {
     e.preventDefault();
     if (busy) return;
     setBusy(true);
-    try { await onSubmit(v); close(); } catch (x) { setErr(x.message); setBusy(false); }
+    try {
+      await onSubmit(values);
+      close();
+    } catch (error) {
+      setErr(error.code ? authErrorMessage(error) : error.message);
+      setBusy(false);
+    }
   };
+
   return (
-    <form onSubmit={go}>
+    <form onSubmit={handleSubmit}>
       {fields.map(f => (
         <label className="f" key={f.k}>{f.label}
           {f.options ? (
-            <select value={v[f.k]} required onChange={e => setV({ ...v, [f.k]: e.target.value })}>
+            <select value={values[f.k]} required onChange={e => setValue(f.k, e.target.value)}>
               <option value="" disabled>Choose…</option>
               {f.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
           ) : (
             <input type={f.type || "text"} step={f.type === "number" ? "0.01" : undefined} min={f.type === "number" ? "0" : undefined}
-              value={v[f.k]} required onChange={e => setV({ ...v, [f.k]: e.target.value })} />
+              value={values[f.k]} required onChange={e => setValue(f.k, e.target.value)} />
           )}
         </label>
       ))}
@@ -136,7 +188,7 @@ function FormBody({ fields, initial = {}, submitLabel = "Save", onSubmit }) {
 }
 
 function Confirm({ message, onYes }) {
-  const { close } = useContext(UI);
+  const { close } = useContext(AppContext);
   return (<>
     <p>{message}</p>
     <div className="acts"><button className="btn" onClick={close}>Cancel</button>
@@ -145,348 +197,414 @@ function Confirm({ message, onYes }) {
 }
 
 function TransferForm({ rows }) {
-  const { close, uid } = useContext(UI);
+  const { close, uid } = useContext(AppContext);
   const [from, setFrom] = useState(rows[0].id), [to, setTo] = useState(rows[1].id);
-  const [mode, setMode] = useState("amount"), [val, setVal] = useState(""), [err, setErr] = useState("");
-  const src = rows.find(r => r.id === from);
-  const amount = mode === "amount" ? +val : (src.bal * +val) / 100;
-  const go = async e => {
+  const [mode, setMode] = useState("amount"), [value, setValue] = useState(""), [err, setErr] = useState("");
+  const source = rows.find(r => r.id === from);
+  const amount = mode === "amount" ? +value : (source.bal * +value) / 100;
+
+  const handleSubmit = async e => {
     e.preventDefault();
     if (from === to) return setErr("Choose two different envelopes.");
     if (!(amount > 0)) return setErr("Enter a value above zero.");
-    if (amount > src.bal + 0.001) return setErr(`${src.name} only has ${K(src.bal)} available.`);
-    await addDoc(col(uid, "transfers"), { from, to, amount: +amount.toFixed(2), mode, date: today(), createdAt: Date.now() });
+    // Small tolerance for floating point rounding
+    if (amount > source.bal + 0.001) return setErr(`${source.name} only has ${formatMoney(source.bal)} available.`);
+    await addDoc(userCollection(uid, "transfers"), { from, to, amount: +amount.toFixed(2), mode, date: today(), createdAt: Date.now() });
     close();
   };
-  const sel = (v, set) => <select value={v} onChange={e => set(e.target.value)}>{rows.map(r => <option key={r.id} value={r.id}>{r.name} ({K(r.bal)})</option>)}</select>;
+
+  const envelopeSelect = (selected, onSelect) => (
+    <select value={selected} onChange={e => onSelect(e.target.value)}>
+      {rows.map(r => <option key={r.id} value={r.id}>{r.name} ({formatMoney(r.bal)})</option>)}
+    </select>
+  );
+
   return (
-    <form onSubmit={go}>
-      <label className="f">From{sel(from, setFrom)}</label>
-      <label className="f">To{sel(to, setTo)}</label>
+    <form onSubmit={handleSubmit}>
+      <label className="f">From{envelopeSelect(from, setFrom)}</label>
+      <label className="f">To{envelopeSelect(to, setTo)}</label>
       <div className="seg">
-        <button type="button" className={mode === "amount" ? "on" : ""} onClick={() => setMode("amount")}>Amount ({symbol()})</button>
+        <button type="button" className={mode === "amount" ? "on" : ""} onClick={() => setMode("amount")}>Amount ({currencySymbol()})</button>
         <button type="button" className={mode === "percent" ? "on" : ""} onClick={() => setMode("percent")}>Percentage of balance</button>
       </div>
       <label className="f">{mode === "amount" ? "Amount" : "Percentage"}
-        <input type="number" step="0.01" min="0" value={val} onChange={e => setVal(e.target.value)} required /></label>
-      {mode === "percent" && val > 0 && <p className="mute">Moves {K(amount)}</p>}
+        <input type="number" step="0.01" min="0" value={value} onChange={e => setValue(e.target.value)} required /></label>
+      {mode === "percent" && value > 0 && <p className="mute">Moves {formatMoney(amount)}</p>}
       {err && <p className="err">{err}</p>}
       <div className="acts"><button type="button" className="btn" onClick={close}>Cancel</button><button className="btn pri">Transfer</button></div>
     </form>
   );
 }
 
-/* ---------- Auth ---------- */
+/* Auth */
+
 function Login() {
-  const [email, setEmail] = useState(""), [pw, setPw] = useState(""), [mode, setMode] = useState("in"), [err, setErr] = useState("");
-  const signIn = mode === "in";
-  const run = async fn => {
-    setErr("");
-    try { await fn(); } catch (x) { setErr(clean(x)); }
+  const [email, setEmail] = useState(""), [password, setPassword] = useState(""), [mode, setMode] = useState("in"), [message, setMessage] = useState("");
+  const isSignIn = mode === "in";
+
+  const attempt = async action => {
+    setMessage("");
+    try { await action(); } catch (error) { setMessage(authErrorMessage(error)); }
   };
-  const go = e => {
+  const handleSubmit = e => {
     e.preventDefault();
-    run(() => (signIn ? signInWithEmailAndPassword : createUserWithEmailAndPassword)(auth, email, pw));
+    attempt(() => (isSignIn ? signInWithEmailAndPassword : createUserWithEmailAndPassword)(auth, email, password));
   };
-  const reset = () => {
-    if (!email) return setErr("Enter your email first.");
-    run(async () => { await sendPasswordResetEmail(auth, email); setErr("If that account exists, a reset link is on its way."); });
+  const resetPassword = () => {
+    if (!email) return setMessage("Enter your email first.");
+    attempt(async () => {
+      await sendPasswordResetEmail(auth, email);
+      setMessage("If that account exists, a reset link is on its way.");
+    });
   };
+
   return (
     <div className="login">
       <img className="login-logo" src={logo} alt="Mwata" />
-      <form className="card login-card page" onSubmit={go}>
-        <h2>{signIn ? "Sign in to your account" : "Create your account"}</h2>
-        <p className="mute">{signIn ? "Sign in to your Mwata account to get started." : "Set up your Mwata account to get started."}</p>
+      <form className="card login-card page" onSubmit={handleSubmit}>
+        <h2>{isSignIn ? "Sign in to your account" : "Create your account"}</h2>
+        <p className="mute">{isSignIn ? "Sign in to your Mwata account to get started." : "Set up your Mwata account to get started."}</p>
         <label className="f">Email<input type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} required /></label>
-        <div className="pw-head"><label htmlFor="pw">Password</label>{signIn && <button type="button" className="link" onClick={reset}>Forgot password?</button>}</div>
-        <label className="f"><input id="pw" type="password" autoComplete={signIn ? "current-password" : "new-password"} minLength={6} value={pw} onChange={e => setPw(e.target.value)} required /></label>
-        {err && <p className="err">{err}</p>}
-        <button className="btn pri wide">{signIn ? "Sign in" : "Create account"}</button>
-        <p className="mute">{signIn ? "New to Mwata? " : "Have an account? "}
-          <button type="button" className="link" onClick={() => setMode(signIn ? "up" : "in")}>{signIn ? "Create an account" : "Sign in"}</button></p>
+        <div className="pw-head"><label htmlFor="pw">Password</label>{isSignIn && <button type="button" className="link" onClick={resetPassword}>Forgot password?</button>}</div>
+        <label className="f"><input id="pw" type="password" autoComplete={isSignIn ? "current-password" : "new-password"} minLength={6} value={password} onChange={e => setPassword(e.target.value)} required /></label>
+        {message && <p className="err">{message}</p>}
+        <button className="btn pri wide">{isSignIn ? "Sign in" : "Create account"}</button>
+        <p className="mute">{isSignIn ? "New to Mwata? " : "Have an account? "}
+          <button type="button" className="link" onClick={() => setMode(isSignIn ? "up" : "in")}>{isSignIn ? "Create an account" : "Sign in"}</button></p>
       </form>
       <p className="mute">One Mwata account for every Mwata product.</p>
     </div>
   );
 }
 
-/* ---------- Shell ---------- */
+/* Shell */
+
 function Shell({ user }) {
   const uid = user.uid;
-  const envs = useCol(uid, "envelopes"), income = useCol(uid, "income"), expenses = useCol(uid, "expenses"), transfers = useCol(uid, "transfers");
-  const [page, setPage] = usePage(), [modal, setModal] = useState(null);
+  const envelopes = useUserCollection(uid, "envelopes");
+  const income = useUserCollection(uid, "income");
+  const expenses = useUserCollection(uid, "expenses");
+  const transfers = useUserCollection(uid, "transfers");
+  const [page, setPage] = useHashPage();
+  const [modal, setModal] = useState(null);
   const error = useAppError();
   const [settings, setSettings] = useState({ nav: DEFAULT_NAV, showChart: true, showRecent: true, rollover: true, currency: "ZMW", theme: "system", name: "", startDay: 1, lowPct: 20 });
   setCurrency(settings.currency);
-  owner = settings.name.trim();
+  ownerName = settings.name.trim();
+
   useEffect(() => {
-    const dark = window.matchMedia("(prefers-color-scheme: dark)");
-    const apply = () => { document.documentElement.dataset.theme = settings.theme === "system" ? (dark.matches ? "dark" : "light") : settings.theme; };
-    apply();
-    dark.addEventListener("change", apply);
-    return () => dark.removeEventListener("change", apply);
+    const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    const applyTheme = () => {
+      document.documentElement.dataset.theme = settings.theme === "system" ? (darkQuery.matches ? "dark" : "light") : settings.theme;
+    };
+    applyTheme();
+    darkQuery.addEventListener("change", applyTheme);
+    return () => darkQuery.removeEventListener("change", applyTheme);
   }, [settings.theme]);
-  const dlg = useRef(null);
+
+  const dialogRef = useRef(null);
   useEffect(() => {
-    const el = dlg.current;
-    if (!el) return;
-    if (modal && !el.open) el.showModal();
-    if (!modal && el.open) el.close();
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (modal && !dialog.open) dialog.showModal();
+    if (!modal && dialog.open) dialog.close();
   }, [modal]);
-  useEffect(() => onSnapshot(doc(db, "users", uid, "meta", "settings"), s => s.exists() && setSettings(p => ({ ...p, ...s.data() })), report), [uid]);
 
-  const d = useMemo(() => {
+  useEffect(() => onSnapshot(
+    settingsDoc(uid),
+    snapshot => snapshot.exists() && setSettings(prev => ({ ...prev, ...snapshot.data() })),
+    reportError
+  ), [uid]);
+
+  const budget = useMemo(() => {
     const since = periodStart(settings.startDay);
-    const [y, m, day] = since.split("-").map(Number);
-    const end = new Date(y, m, day).toLocaleDateString("en-CA");
-    const now = x => x.date >= since && x.date < end;
-    const past = x => settings.rollover && x.date < since;
-    const ids = new Set(envs.map(e => e.id));
-    const live = transfers.filter(t => ids.has(t.from) && ids.has(t.to));
-    const totals = (e, when) => ({
-      alloc: sum(income.filter(when), i => (+i.amount * +(i.alloc ? i.alloc[e.id] || 0 : e.pct || 0)) / 100),
-      tin: sum(live.filter(t => t.to === e.id && when(t)), t => t.amount),
-      tout: sum(live.filter(t => t.from === e.id && when(t)), t => t.amount),
-      spent: sum(expenses.filter(x => x.envelopeId === e.id && when(x)), x => +x.amount),
+    // month is 1-based here but 0-based in Date, so this is one month after `since`
+    const [year, month, day] = since.split("-").map(Number);
+    const end = new Date(year, month, day).toLocaleDateString("en-CA");
+    const isCurrent = entry => entry.date >= since && entry.date < end;
+    const isPast = entry => settings.rollover && entry.date < since;
+
+    // Ignore transfers involving deleted envelopes
+    const envelopeIds = new Set(envelopes.map(env => env.id));
+    const validTransfers = transfers.filter(t => envelopeIds.has(t.from) && envelopeIds.has(t.to));
+
+    const totalsFor = (env, inPeriod) => ({
+      alloc: sum(income.filter(inPeriod), entry => (+entry.amount * +(entry.alloc ? entry.alloc[env.id] || 0 : env.pct || 0)) / 100),
+      tin: sum(validTransfers.filter(t => t.to === env.id && inPeriod(t)), t => t.amount),
+      tout: sum(validTransfers.filter(t => t.from === env.id && inPeriod(t)), t => t.amount),
+      spent: sum(expenses.filter(x => x.envelopeId === env.id && inPeriod(x)), x => +x.amount),
     });
-    const rows = envs.map(e => {
-      const p = totals(e, past), c = totals(e, now);
-      const alloc = p.alloc + p.tin - p.tout - p.spent + c.alloc;
-      return { ...e, ...c, alloc, bal: alloc + c.tin - c.tout - c.spent };
+
+    const rows = envelopes.map(env => {
+      const past = totalsFor(env, isPast);
+      const current = totalsFor(env, isCurrent);
+      // Leftovers from earlier periods are added to this period's allocation
+      const alloc = past.alloc + past.tin - past.tout - past.spent + current.alloc;
+      return { ...env, ...current, alloc, bal: alloc + current.tin - current.tout - current.spent };
     }).sort((a, b) => a.createdAt - b.createdAt);
-    const carried = sum(income.filter(past), i => +i.amount) - sum(expenses.filter(past), x => +x.amount);
-    const pool = carried + sum(income.filter(now), i => +i.amount);
-    const pct = Math.round(sum(envs, e => +e.pct || 0) * 100) / 100;
-    return { pool, carried, rows, spent: sum(expenses.filter(now), x => +x.amount), pct, income, expenses, transfers };
-  }, [envs, income, expenses, transfers, settings.startDay, settings.rollover]);
 
+    const carried = sum(income.filter(isPast), entry => +entry.amount) - sum(expenses.filter(isPast), x => +x.amount);
+    const pool = carried + sum(income.filter(isCurrent), entry => +entry.amount);
+    const spent = sum(expenses.filter(isCurrent), x => +x.amount);
+    const pct = Math.round(sum(envelopes, env => +env.pct || 0) * 100) / 100;
+
+    return { pool, carried, rows, spent, pct, income, expenses, transfers };
+  }, [envelopes, income, expenses, transfers, settings.startDay, settings.rollover]);
+
+  // At 100% allocated, lock in the split so later changes don't rewrite history
   useEffect(() => {
-    if (d.pct !== 100) return;
-    const split = Object.fromEntries(envs.map(e => [e.id, +e.pct]));
-    income.filter(i => !i.alloc).forEach(i => updateDoc(ref(uid, "income", i.id), { alloc: split }));
-  }, [d.pct, envs, income, uid]);
+    if (budget.pct !== 100) return;
+    const split = Object.fromEntries(envelopes.map(env => [env.id, +env.pct]));
+    income.filter(entry => !entry.alloc).forEach(entry => updateDoc(userDoc(uid, "income", entry.id), { alloc: split }));
+  }, [budget.pct, envelopes, income, uid]);
 
-  const ui = {
+  const context = {
     uid,
     open: (title, node) => setModal({ title, node }),
     close: () => setModal(null),
     confirm: (message, onYes) => setModal({ title: "Are you sure?", node: <Confirm message={message} onYes={onYes} /> }),
-    transfer: () => d.rows.length < 2
+    transfer: () => budget.rows.length < 2
       ? setModal({ title: "Transfer funds", node: <p>Create at least two envelopes before transferring.</p> })
-      : setModal({ title: "Transfer funds", node: <TransferForm rows={d.rows} /> }),
+      : setModal({ title: "Transfer funds", node: <TransferForm rows={budget.rows} /> }),
   };
-  const order = [...settings.nav.filter(k => NAV[k]), ...DEFAULT_NAV.filter(k => !settings.nav.includes(k))];
+
+  // Saved order first, then any pages missing from it
+  const navOrder = [...settings.nav.filter(k => NAV[k]), ...DEFAULT_NAV.filter(k => !settings.nav.includes(k))];
   const Page = { start: GetStarted, dashboard: Dashboard, envelopes: Envelopes, income: Income, expenses: Expenses, settings: Settings }[page];
 
-  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 760px)").matches);
+  const [isNarrow, setIsNarrow] = useState(() => window.matchMedia("(max-width: 760px)").matches);
   useEffect(() => {
-    const mq = window.matchMedia("(max-width: 760px)");
-    const update = () => setNarrow(mq.matches);
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
+    const query = window.matchMedia("(max-width: 760px)");
+    const update = () => setIsNarrow(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
   }, []);
-  const goTo = k => {
-    setPage(k);
-    if (narrow) document.getElementById("site-menu")?.hidePopover?.();
+
+  const goTo = key => {
+    setPage(key);
+    if (isNarrow) document.getElementById("site-menu")?.hidePopover?.();
+  };
+
+  const closeOnBackdropClick = e => {
+    if (e.target !== e.currentTarget) return;
+    const box = e.currentTarget.getBoundingClientRect();
+    const outside = e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom;
+    if (outside) setModal(null);
   };
 
   return (
-    <UI.Provider value={ui}>
+    <AppContext.Provider value={context}>
       <div className="shell">
         <nav className="side">
           <img className="logo" src={logo} alt="Mwata" />
           <button type="button" className="btn menu-btn" popovertarget="site-menu">☰ Menu</button>
-          <div id="site-menu" className="menu" popover={narrow ? "auto" : undefined}>
-            {order.map(k => <button key={k} className={"nav" + (page === k ? " on" : "")}
+          <div id="site-menu" className="menu" popover={isNarrow ? "auto" : undefined}>
+            {navOrder.map(k => <button key={k} className={"nav" + (page === k ? " on" : "")}
               aria-current={page === k ? "page" : undefined} onClick={() => goTo(k)}>{NAV[k]}</button>)}
             <button className="nav out" onClick={() => signOut(auth)}>Sign out</button>
           </div>
         </nav>
-        <main>{error && <div className="warn" role="alert">{error}</div>}<div className="page" key={page}><Page d={d} go={setPage} settings={settings} user={user} /></div></main>
-        <QuickAdd d={d} />
+        <main>{error && <div className="warn" role="alert">{error}</div>}<div className="page" key={page}><Page budget={budget} go={setPage} settings={settings} user={user} /></div></main>
+        {page === "dashboard" && <QuickAdd budget={budget} />}
       </div>
-      <dialog ref={dlg} className="modal" aria-labelledby="dlg-title" onClose={() => setModal(null)}
-        onClick={e => {
-          if (e.target !== e.currentTarget) return;
-          const r = e.currentTarget.getBoundingClientRect();
-          const outside = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-          if (outside) setModal(null);
-        }}>
+      <dialog ref={dialogRef} className="modal" aria-labelledby="dlg-title" onClose={() => setModal(null)} onClick={closeOnBackdropClick}>
         {modal && <>
           <button type="button" className="x" aria-label="Close" onClick={() => setModal(null)}>✕</button>
           <h1 id="dlg-title">{modal.title}</h1>{modal.node}
         </>}
       </dialog>
-    </UI.Provider>
+    </AppContext.Provider>
   );
 }
+
 const Head = ({ title, children }) => <div className="head"><h1>{title}</h1><div className="row">{children}</div></div>;
-const Net = ({ r }) => (<>{r.tin > 0 && <span className="up">+{K(r.tin)} </span>}{r.tout > 0 && <span className="down">−{K(r.tout)}</span>}{!r.tin && !r.tout && <span className="mute">—</span>}</>);
+const Net = ({ r }) => (<>{r.tin > 0 && <span className="up">+{formatMoney(r.tin)} </span>}{r.tout > 0 && <span className="down">−{formatMoney(r.tout)}</span>}{!r.tin && !r.tout && <span className="mute">—</span>}</>);
 
 const expenseFields = rows => [
   { k: "description", label: "Description" },
-  { k: "amount", label: `Amount (${symbol()})`, type: "number" },
+  { k: "amount", label: `Amount (${currencySymbol()})`, type: "number" },
   { k: "envelopeId", label: "Envelope", options: rows.map(r => ({ value: r.id, label: r.name })) },
   { k: "date", label: "Date", type: "date", def: today() },
 ];
-const expenseData = v => ({ description: v.description.trim(), amount: +v.amount, envelopeId: v.envelopeId, date: v.date });
+const toExpense = values => ({ description: values.description.trim(), amount: +values.amount, envelopeId: values.envelopeId, date: values.date });
 
-function QuickAdd({ d }) {
-  const { uid, open } = useContext(UI);
-  const add = v => addDoc(col(uid, "expenses"), { ...expenseData(v), createdAt: Date.now() });
+function QuickAdd({ budget }) {
+  const { uid, open } = useContext(AppContext);
+  const addExpense = values => addDoc(userCollection(uid, "expenses"), { ...toExpense(values), createdAt: Date.now() });
   return <button type="button" className="fab" aria-label="Add expense" onClick={() => open("Add expense",
-    d.rows.length ? <FormBody fields={expenseFields(d.rows)} submitLabel="Add" onSubmit={add} /> : <p>Create an envelope first.</p>)}>+</button>;
+    budget.rows.length ? <FormBody fields={expenseFields(budget.rows)} submitLabel="Add" onSubmit={addExpense} /> : <p>Create an envelope first.</p>)}>+</button>;
 }
 
 function Restore() {
-  const { uid, open, close } = useContext(UI);
-  const names = ["envelopes", "income", "expenses", "transfers"];
+  const { uid, open, close } = useContext(AppContext);
+
   const restore = async data => {
     close();
     try {
       await wipeData(uid);
-      for (const n of names) await Promise.all(data[n].map(({ id, ...v }, i) =>
-        fs.setDoc(ref(uid, n, id), n === "envelopes" ? { createdAt: i, ...v } : v)));
-      if (data.settings) await fs.setDoc(doc(db, "users", uid, "meta", "settings"), data.settings);
-    } catch (x) { report(x); }
+      // These use fs.setDoc directly because we want to wait for each write
+      for (const name of COLLECTIONS) {
+        await Promise.all(data[name].map(({ id, ...values }, i) =>
+          fs.setDoc(userDoc(uid, name, id), name === "envelopes" ? { createdAt: i, ...values } : values)));
+      }
+      if (data.settings) await fs.setDoc(settingsDoc(uid), data.settings);
+    } catch (error) {
+      reportError(error);
+    }
   };
-  const pick = async e => {
+
+  const pickFile = async e => {
     const file = e.target.files[0];
+    // Clear the input so the same file can be picked again
     e.target.value = "";
     if (!file) return;
     try {
       const data = JSON.parse(await file.text());
-      if (!names.every(n => Array.isArray(data[n]) && data[n].every(x => x.id))) throw new Error("Not a Cash Capsule backup.");
+      const isBackup = COLLECTIONS.every(name => Array.isArray(data[name]) && data[name].every(item => item.id));
+      if (!isBackup) throw new Error("Not a Cash Capsule backup.");
       open("Restore backup", <><p>This replaces all your current data.</p>
         <div className="acts"><button className="btn" onClick={close}>Cancel</button><button className="btn pri" onClick={() => restore(data)}>Replace</button></div></>);
-    } catch (x) { open("Couldn't read file", <p>{x.message}</p>); }
+    } catch (error) {
+      open("Couldn't read file", <p>{error.message}</p>);
+    }
   };
-  return <label className="f">Restore from backup<input type="file" accept=".json" onChange={pick} /></label>;
+
+  return <label className="f">Restore from backup<input type="file" accept=".json" onChange={pickFile} /></label>;
 }
 
-/* ---------- Pages ---------- */
-function GetStarted({ d, go }) {
+/* Pages */
+
+function GetStarted({ budget, go }) {
   const steps = [
-    ["Add your income", d.income.length > 0, "income"],
-    ["Create your envelopes", d.rows.length > 0, "envelopes"],
-    ["Allocate 100% of your income", d.pct === 100, "envelopes"],
-    ["Log your first expense", d.expenses.length > 0, "expenses"],
-    ["Move money between envelopes", d.transfers.length > 0, "envelopes"],
+    ["Add your income", budget.income.length > 0, "income"],
+    ["Create your envelopes", budget.rows.length > 0, "envelopes"],
+    ["Allocate 100% of your income", budget.pct === 100, "envelopes"],
+    ["Log your first expense", budget.expenses.length > 0, "expenses"],
+    ["Move money between envelopes", budget.transfers.length > 0, "envelopes"],
   ];
   return (<>
     <Head title="Get started" />
-    {steps.map(([t, done, to]) => (
-      <div className="card step" key={t}><span className={"tick" + (done ? " done" : "")}>{done ? "✓" : ""}</span>
-        <span style={{ flex: 1 }}>{t}</span>{!done && <button className="btn sm" onClick={() => go(to)}>Go</button>}</div>
+    {steps.map(([label, done, target]) => (
+      <div className="card step" key={label}><span className={"tick" + (done ? " done" : "")}>{done ? "✓" : ""}</span>
+        <span style={{ flex: 1 }}>{label}</span>{!done && <button className="btn sm" onClick={() => go(target)}>Go</button>}</div>
     ))}
   </>);
 }
 
-function Dashboard({ d, settings }) {
-  const { transfer } = useContext(UI);
-  const recent = [...d.expenses].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
-  const byId = Object.fromEntries(d.rows.map(r => [r.id, r]));
-  const low = d.rows.filter(r => {
+function Dashboard({ budget, settings }) {
+  const { transfer } = useContext(AppContext);
+  const recent = [...budget.expenses].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
+  const envelopeById = Object.fromEntries(budget.rows.map(r => [r.id, r]));
+  const lowEnvelopes = budget.rows.filter(r => {
     const funded = r.alloc + r.tin - r.tout;
     return settings.lowPct > 0 && funded > 0 && r.bal < (funded * settings.lowPct) / 100;
   });
+
   return (<>
-    <Head title={settings.name ? `Hi, ${settings.name}` : "Dashboard"}><button className="btn" onClick={() => exportSummary(d, settings)}>Download summary</button><button className="btn pri" onClick={transfer}>Transfer</button></Head>
+    <Head title={settings.name ? `Hi, ${settings.name}` : "Dashboard"}><button className="btn" onClick={() => exportSummary(budget, settings)}>Download summary</button><button className="btn pri" onClick={transfer}>Transfer</button></Head>
     <div className="grid">
-      <div className="card stat"><span className="mute">Income pool</span><b>{K(d.pool)}</b></div>
-      <div className="card stat"><span className="mute">Spent</span><b className="down">{K(d.spent)}</b></div>
-      <div className="card stat"><span className="mute">Remaining</span><b className="up">{K(d.pool - d.spent)}</b></div>
-      <div className="card stat"><span className="mute">Carried over</span><b>{K(d.carried)}</b></div>
+      <div className="card stat"><span className="mute">Income pool</span><b>{formatMoney(budget.pool)}</b></div>
+      <div className="card stat"><span className="mute">Spent</span><b className="down">{formatMoney(budget.spent)}</b></div>
+      <div className="card stat"><span className="mute">Remaining</span><b className="up">{formatMoney(budget.pool - budget.spent)}</b></div>
+      <div className="card stat"><span className="mute">Carried over</span><b>{formatMoney(budget.carried)}</b></div>
     </div>
-    {low.length > 0 && <div className="warn">Low balance: {low.map(r => `${r.name} (${K(r.bal)})`).join(", ")}</div>}
+    {lowEnvelopes.length > 0 && <div className="warn">Low balance: {lowEnvelopes.map(r => `${r.name} (${formatMoney(r.bal)})`).join(", ")}</div>}
     <div className="grid">
-            {d.rows.map(r => {
+      {budget.rows.map(r => {
         const funded = r.alloc + r.tin - r.tout;
         const used = funded > 0 ? (r.spent / funded) * 100 : r.spent > 0 || r.bal < 0 ? 100 : 0;
-        const health = used >= 85 ? "#dc2626" : used >= 60 ? "#f59e0b" : "#16a34a";
+        const healthColor = used >= 85 ? "#dc2626" : used >= 60 ? "#f59e0b" : "#16a34a";
         return (
           <div className="card" key={r.id}>
-            <div className="row" style={{ justifyContent: "space-between" }}><span><i className="dot" style={{ background: r.color }} />{r.name}</span><b>{K(r.bal)}</b></div>
+            <div className="row" style={{ justifyContent: "space-between" }}><span><i className="dot" style={{ background: r.color }} />{r.name}</span><b>{formatMoney(r.bal)}</b></div>
             <div className="mute"><Net r={r} /></div>
-            <div className="bar"><i style={{ width: Math.min(100, used) + "%", background: health }} /></div>
-            <div className="mute" style={{ marginTop: 6, color: health }}>{Math.round(used)}% used</div>
+            <div className="bar"><i style={{ width: Math.min(100, used) + "%", background: healthColor }} /></div>
+            <div className="mute" style={{ marginTop: 6, color: healthColor }}>{Math.round(used)}% used</div>
           </div>
         );
       })}
-      {!d.rows.length && <div className="card mute">No envelopes yet. Create one from the Envelopes tab.</div>}
+      {!budget.rows.length && <div className="card mute">No envelopes yet. Create one from the Envelopes tab.</div>}
     </div>
-    {settings.showChart && d.rows.length > 0 && (
-      <div className="card chart"><ResponsiveContainer><BarChart data={d.rows.map(r => ({ name: r.name, Spent: r.spent, Balance: Math.max(r.bal, 0) }))}>
-        <CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="name" /><YAxis /><Tooltip formatter={K} />
+    {settings.showChart && budget.rows.length > 0 && (
+      <div className="card chart"><ResponsiveContainer><BarChart data={budget.rows.map(r => ({ name: r.name, Spent: r.spent, Balance: Math.max(r.bal, 0) }))}>
+        <CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="name" /><YAxis /><Tooltip formatter={formatMoney} />
         <Bar dataKey="Spent" fill="#b91c1c" radius={[4, 4, 0, 0]} /><Bar dataKey="Balance" fill="#15803d" radius={[4, 4, 0, 0]} />
       </BarChart></ResponsiveContainer></div>
     )}
     {settings.showRecent && (<><h3 style={{ margin: "20px 0 10px" }}>Recent expenses</h3>
       <table><tbody>{recent.map(x => <tr key={x.id}><td>{x.date}</td><td>{x.description}</td>
-        <td><i className="dot" style={{ background: byId[x.envelopeId]?.color }} />{byId[x.envelopeId]?.name}</td><td className="num down">−{K(x.amount)}</td></tr>)}
+        <td><i className="dot" style={{ background: envelopeById[x.envelopeId]?.color }} />{envelopeById[x.envelopeId]?.name}</td><td className="num down">−{formatMoney(x.amount)}</td></tr>)}
         {!recent.length && <tr><td className="mute">Nothing logged yet.</td></tr>}</tbody></table></>)}
   </>);
 }
 
-function Envelopes({ d }) {
-  const { uid, open, confirm, transfer } = useContext(UI);
+function Envelopes({ budget }) {
+  const { uid, open, confirm, transfer } = useContext(AppContext);
   const fields = [
     { k: "name", label: "Name" },
     { k: "pct", label: "Share of income (%)", type: "number" },
-    { k: "color", label: "Colour", options: COLORS.map((c, i) => ({ value: c, label: COLOR_NAMES[i] })), def: COLORS[d.rows.length % COLORS.length] },
+    { k: "color", label: "Colour", options: COLORS.map((c, i) => ({ value: c, label: COLOR_NAMES[i] })), def: COLORS[budget.rows.length % COLORS.length] },
   ];
-  const save = id => async v => {
-    const pct = +v.pct, others = d.pct - (id ? +d.rows.find(r => r.id === id).pct : 0);
+
+  const save = id => async values => {
+    const pct = +values.pct;
+    const others = budget.pct - (id ? +budget.rows.find(r => r.id === id).pct : 0);
     if (pct < 0 || others + pct > 100.001) throw new Error(`Allocations can't exceed 100%. You have ${(100 - others).toFixed(2)}% left.`);
-    const data = { name: v.name.trim(), pct, color: v.color };
-    id ? await updateDoc(ref(uid, "envelopes", id), data) : await addDoc(col(uid, "envelopes"), { ...data, createdAt: Date.now() });
+    const data = { name: values.name.trim(), pct, color: values.color };
+    id ? await updateDoc(userDoc(uid, "envelopes", id), data) : await addDoc(userCollection(uid, "envelopes"), { ...data, createdAt: Date.now() });
   };
-  const nameOf = id => d.rows.find(r => r.id === id)?.name || "Deleted envelope";
+  const nameOf = id => budget.rows.find(r => r.id === id)?.name || "Deleted envelope";
+
   return (<>
     <Head title="Envelopes">
       <button className="btn" onClick={transfer}>Transfer</button>
       <button className="btn pri" onClick={() => open("Create envelope", <FormBody fields={fields} submitLabel="Create" onSubmit={save(null)} />)}>Create envelope</button>
-      <button className="btn" disabled={!d.rows.length} onClick={() => exportSheet("envelopes",
+      <button className="btn" disabled={!budget.rows.length} onClick={() => exportSheet("envelopes",
         ["Envelope", "Share %", "Available", "Transferred in", "Transferred out", "Spent", "Balance", "Currency"],
-        d.rows.map(r => [r.name, +r.pct, r.alloc, r.tin, r.tout, r.spent, r.bal, currencyCode()]))}>Export Excel</button>
+        budget.rows.map(r => [r.name, +r.pct, r.alloc, r.tin, r.tout, r.spent, r.bal, currencyCode()]))}>Export Excel</button>
     </Head>
-    {d.pct !== 100 && d.rows.length > 0 && <div className="warn">{d.pct < 100 ? `${(100 - d.pct).toFixed(2)}% of your income is unallocated.` : "Allocations exceed 100%."}</div>}
+    {budget.pct !== 100 && budget.rows.length > 0 && <div className="warn">{budget.pct < 100 ? `${(100 - budget.pct).toFixed(2)}% of your income is unallocated.` : "Allocations exceed 100%."}</div>}
     <table>
       <thead><tr><th>Envelope</th><th className="num">Available</th><th className="num">Transfers</th><th className="num">Spent</th><th className="num">Balance</th><th /></tr></thead>
-      <tbody>{d.rows.map(r => (
+      <tbody>{budget.rows.map(r => (
         <tr key={r.id}>
           <td><i className="dot" style={{ background: r.color }} />{r.name}</td>
-          <td className="num">{K(r.alloc)} <span className="mute">({+r.pct}%)</span></td>
+          <td className="num">{formatMoney(r.alloc)} <span className="mute">({+r.pct}%)</span></td>
           <td className="num"><Net r={r} /></td>
-          <td className="num">{K(r.spent)}</td>
-          <td className={"num " + (r.bal < 0 ? "down" : "")}><b>{K(r.bal)}</b></td>
+          <td className="num">{formatMoney(r.spent)}</td>
+          <td className={"num " + (r.bal < 0 ? "down" : "")}><b>{formatMoney(r.bal)}</b></td>
           <td className="num"><div className="row" style={{ justifyContent: "flex-end" }}>
             <button className="btn sm" onClick={() => open("Edit envelope", <FormBody fields={fields} initial={r} onSubmit={save(r.id)} />)}>Edit</button>
-            <button className="btn sm bad" onClick={() => confirm(`Delete "${r.name}"? Its expenses stay in your history.`, () => deleteDoc(ref(uid, "envelopes", r.id)))}>Delete</button></div></td>
+            <button className="btn sm bad" onClick={() => confirm(`Delete "${r.name}"? Its expenses stay in your history.`, () => deleteDoc(userDoc(uid, "envelopes", r.id)))}>Delete</button></div></td>
         </tr>))}
-        {!d.rows.length && <tr><td colSpan="6" className="mute">No envelopes yet. Create your first one.</td></tr>}</tbody>
+        {!budget.rows.length && <tr><td colSpan="6" className="mute">No envelopes yet. Create your first one.</td></tr>}</tbody>
     </table>
-    {d.transfers.length > 0 && (<>
+    {budget.transfers.length > 0 && (<>
       <h3 style={{ margin: "20px 0 10px" }}>Transfer history</h3>
-      <table><tbody>{[...d.transfers].sort((a, b) => b.createdAt - a.createdAt).map(t => (
-        <tr key={t.id}><td>{t.date}</td><td>{nameOf(t.from)} → {nameOf(t.to)}</td><td className="num">{K(t.amount)}</td>
-          <td className="num"><button className="btn sm bad" onClick={() => confirm("Delete this transfer and reverse it?", () => deleteDoc(ref(uid, "transfers", t.id)))}>Undo</button></td></tr>))}
+      <table><tbody>{[...budget.transfers].sort((a, b) => b.createdAt - a.createdAt).map(t => (
+        <tr key={t.id}><td>{t.date}</td><td>{nameOf(t.from)} → {nameOf(t.to)}</td><td className="num">{formatMoney(t.amount)}</td>
+          <td className="num"><button className="btn sm bad" onClick={() => confirm("Delete this transfer and reverse it?", () => deleteDoc(userDoc(uid, "transfers", t.id)))}>Undo</button></td></tr>))}
       </tbody></table></>)}
   </>);
 }
 
-function Income({ d }) {
-  const { uid, open, confirm } = useContext(UI);
-  const fields = [{ k: "source", label: "Source" }, { k: "amount", label: `Amount (${symbol()})`, type: "number" }, { k: "date", label: "Date", type: "date", def: today() }];
-  const save = id => async v => {
-    const data = { source: v.source.trim(), amount: +v.amount, date: v.date };
-    id ? await updateDoc(ref(uid, "income", id), data) : await addDoc(col(uid, "income"), { ...data, createdAt: Date.now() });
+function Income({ budget }) {
+  const { uid, open, confirm } = useContext(AppContext);
+  const fields = [{ k: "source", label: "Source" }, { k: "amount", label: `Amount (${currencySymbol()})`, type: "number" }, { k: "date", label: "Date", type: "date", def: today() }];
+
+  const save = id => async values => {
+    const data = { source: values.source.trim(), amount: +values.amount, date: values.date };
+    id ? await updateDoc(userDoc(uid, "income", id), data) : await addDoc(userCollection(uid, "income"), { ...data, createdAt: Date.now() });
   };
-  const monthly = Object.entries(d.income.reduce((m, i) => ({ ...m, [i.date.slice(0, 7)]: (m[i.date.slice(0, 7)] || 0) + +i.amount }), {}))
-    .sort().map(([month, Income]) => ({ month, Income }));
-  const sorted = [...d.income].sort((a, b) => b.date.localeCompare(a.date));
-  const slices = d.rows.filter(r => r.alloc > 0);
+
+  const totalsByMonth = budget.income.reduce((totals, entry) => {
+    const month = entry.date.slice(0, 7);
+    return { ...totals, [month]: (totals[month] || 0) + +entry.amount };
+  }, {});
+  const monthly = Object.entries(totalsByMonth).sort().map(([month, Income]) => ({ month, Income }));
+  const sorted = [...budget.income].sort((a, b) => b.date.localeCompare(a.date));
+  const slices = budget.rows.filter(r => r.alloc > 0);
+
   return (<>
     <Head title="Income"><button className="btn pri" onClick={() => open("Add income", <FormBody fields={fields} submitLabel="Add" onSubmit={save(null)} />)}>Add income</button>
       <button className="btn" disabled={!sorted.length} onClick={() => exportSheet("income",
@@ -494,133 +612,167 @@ function Income({ d }) {
         sorted.map(i => [i.date, i.source, +i.amount, currencyCode()]))}>Export Excel</button></Head>
     <div className="grid">
       <div className="card"><div className="mute">Monthly income</div><div className="chart"><ResponsiveContainer><BarChart data={monthly}>
-        <CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" /><YAxis /><Tooltip formatter={K} /><Bar dataKey="Income" fill="#377DFF" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div></div>
+        <CartesianGrid strokeDasharray="3 3" vertical={false} /><XAxis dataKey="month" /><YAxis /><Tooltip formatter={formatMoney} /><Bar dataKey="Income" fill="#377DFF" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div></div>
       <div className="card"><div className="mute">Allocation by envelope</div><div className="chart"><ResponsiveContainer><PieChart>
-        <Pie data={slices} dataKey="alloc" nameKey="name" innerRadius={50}>{slices.map(r => <Cell key={r.id} fill={r.color} />)}</Pie><Tooltip formatter={K} /></PieChart></ResponsiveContainer></div></div>
+        <Pie data={slices} dataKey="alloc" nameKey="name" innerRadius={50}>{slices.map(r => <Cell key={r.id} fill={r.color} />)}</Pie><Tooltip formatter={formatMoney} /></PieChart></ResponsiveContainer></div></div>
     </div>
     <table><thead><tr><th>Date</th><th>Source</th><th className="num">Amount</th><th /></tr></thead>
       <tbody>{sorted.map(i => (
-        <tr key={i.id}><td>{i.date}</td><td>{i.source}</td><td className="num up">+{K(i.amount)}</td>
+        <tr key={i.id}><td>{i.date}</td><td>{i.source}</td><td className="num up">+{formatMoney(i.amount)}</td>
           <td className="num"><div className="row" style={{ justifyContent: "flex-end" }}>
             <button className="btn sm" onClick={() => open("Edit income", <FormBody fields={fields} initial={i} onSubmit={save(i.id)} />)}>Edit</button>
-            <button className="btn sm bad" onClick={() => confirm("Delete this income entry? Envelope balances will update.", () => deleteDoc(ref(uid, "income", i.id)))}>Delete</button></div></td></tr>))}
+            <button className="btn sm bad" onClick={() => confirm("Delete this income entry? Envelope balances will update.", () => deleteDoc(userDoc(uid, "income", i.id)))}>Delete</button></div></td></tr>))}
         {!sorted.length && <tr><td colSpan="4" className="mute">No income logged yet.</td></tr>}</tbody></table>
   </>);
 }
 
-function Expenses({ d }) {
-  const { uid, open, confirm } = useContext(UI);
-  const [page, setPage] = useState(0), [q, setQ] = useState(""), PER = 8;
-  const byId = Object.fromEntries(d.rows.map(r => [r.id, r]));
-  const fields = expenseFields(d.rows);
-  const save = id => async v => {
-    const data = expenseData(v);
-    id ? await updateDoc(ref(uid, "expenses", id), data) : await addDoc(col(uid, "expenses"), { ...data, createdAt: Date.now() });
+function Expenses({ budget }) {
+  const { uid, open, confirm } = useContext(AppContext);
+  const [page, setPage] = useState(0), [query, setQuery] = useState("");
+  const PER_PAGE = 8;
+  const envelopeById = Object.fromEntries(budget.rows.map(r => [r.id, r]));
+  const fields = expenseFields(budget.rows);
+
+  const save = id => async values => {
+    const data = toExpense(values);
+    id ? await updateDoc(userDoc(uid, "expenses", id), data) : await addDoc(userCollection(uid, "expenses"), { ...data, createdAt: Date.now() });
   };
-  const sorted = d.expenses.filter(x => `${x.description} ${byId[x.envelopeId]?.name || ""} ${x.date}`.toLowerCase().includes(q.toLowerCase()))
+
+  const matches = budget.expenses
+    .filter(x => `${x.description} ${envelopeById[x.envelopeId]?.name || ""} ${x.date}`.toLowerCase().includes(query.toLowerCase()))
     .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
-  const pages = Math.max(1, Math.ceil(sorted.length / PER)), cur = Math.min(page, pages - 1);
+  const pageCount = Math.max(1, Math.ceil(matches.length / PER_PAGE));
+  // Deleting can leave us past the last page
+  const currentPage = Math.min(page, pageCount - 1);
+
   return (<>
     <Head title="Expenses">
-      <button className="btn pri" onClick={() => open("Add expense", d.rows.length
+      <button className="btn pri" onClick={() => open("Add expense", budget.rows.length
         ? <FormBody fields={fields} submitLabel="Add" onSubmit={save(null)} />
         : <p>Create an envelope first so the expense has somewhere to go.</p>)}>Add expense</button>
-      <button className="btn" disabled={!sorted.length} onClick={() => exportSheet("expenses",
+      <button className="btn" disabled={!matches.length} onClick={() => exportSheet("expenses",
         ["Date", "Description", "Envelope", "Amount", "Currency"],
-        sorted.map(x => [x.date, x.description, byId[x.envelopeId]?.name || "Deleted envelope", +x.amount, currencyCode()]))}>Export Excel</button></Head>
-    <label className="f">Search<input type="search" value={q} onChange={e => { setQ(e.target.value); setPage(0); }} /></label>
+        matches.map(x => [x.date, x.description, envelopeById[x.envelopeId]?.name || "Deleted envelope", +x.amount, currencyCode()]))}>Export Excel</button></Head>
+    <label className="f">Search<input type="search" value={query} onChange={e => { setQuery(e.target.value); setPage(0); }} /></label>
     <table><thead><tr><th>Date</th><th>Description</th><th>Envelope</th><th className="num">Amount</th><th /></tr></thead>
-      <tbody>{sorted.slice(cur * PER, cur * PER + PER).map(x => (
+      <tbody>{matches.slice(currentPage * PER_PAGE, currentPage * PER_PAGE + PER_PAGE).map(x => (
         <tr key={x.id}><td>{x.date}</td><td>{x.description}</td>
-          <td>{byId[x.envelopeId] ? <><i className="dot" style={{ background: byId[x.envelopeId].color }} />{byId[x.envelopeId].name}</> : <span className="mute">Deleted envelope</span>}</td>
-          <td className="num down">−{K(x.amount)}</td>
+          <td>{envelopeById[x.envelopeId] ? <><i className="dot" style={{ background: envelopeById[x.envelopeId].color }} />{envelopeById[x.envelopeId].name}</> : <span className="mute">Deleted envelope</span>}</td>
+          <td className="num down">−{formatMoney(x.amount)}</td>
           <td className="num"><div className="row" style={{ justifyContent: "flex-end" }}>
             <button className="btn sm" onClick={() => open("Edit expense", <FormBody fields={fields} initial={x} onSubmit={save(x.id)} />)}>Edit</button>
-            <button className="btn sm bad" onClick={() => confirm(`Delete "${x.description}"?`, () => deleteDoc(ref(uid, "expenses", x.id)))}>Delete</button></div></td></tr>))}
-        {!sorted.length && <tr><td colSpan="5" className="mute">{q ? "No matches." : "No expenses logged yet."}</td></tr>}</tbody></table>
-    {pages > 1 && <div className="pager"><button className="btn sm" disabled={cur === 0} onClick={() => setPage(cur - 1)}>Previous</button>
-      <span className="mute">Page {cur + 1} of {pages}</span><button className="btn sm" disabled={cur >= pages - 1} onClick={() => setPage(cur + 1)}>Next</button></div>}
+            <button className="btn sm bad" onClick={() => confirm(`Delete "${x.description}"?`, () => deleteDoc(userDoc(uid, "expenses", x.id)))}>Delete</button></div></td></tr>))}
+        {!matches.length && <tr><td colSpan="5" className="mute">{query ? "No matches." : "No expenses logged yet."}</td></tr>}</tbody></table>
+    {pageCount > 1 && <div className="pager"><button className="btn sm" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}>Previous</button>
+      <span className="mute">Page {currentPage + 1} of {pageCount}</span><button className="btn sm" disabled={currentPage >= pageCount - 1} onClick={() => setPage(currentPage + 1)}>Next</button></div>}
   </>);
 }
 
-function Settings({ d, settings, user }) {
-  const { uid, open } = useContext(UI);
-  const [draft, setDraft] = useState(settings), [pw, setPw] = useState("");
+function Settings({ budget, settings, user }) {
+  const { uid, open } = useContext(AppContext);
+  const [draft, setDraft] = useState(settings), [password, setPassword] = useState("");
   useEffect(() => setDraft(settings), [settings]);
-  const move = (i, dir) => { const n = [...draft.nav]; const j = i + dir; if (j < 0 || j >= n.length) return;[n[i], n[j]] = [n[j], n[i]]; setDraft({ ...draft, nav: n }); };
+  const update = (key, value) => setDraft({ ...draft, [key]: value });
+
+  const move = (index, direction) => {
+    const nav = [...draft.nav];
+    const target = index + direction;
+    if (target < 0 || target >= nav.length) return;
+    [nav[index], nav[target]] = [nav[target], nav[index]];
+    setDraft({ ...draft, nav });
+  };
+
   const save = async () => {
     try {
-      await setDoc(doc(db, "users", uid, "meta", "settings"), draft, { merge: true });
-      if (pw) { await updatePassword(auth.currentUser, pw); setPw(""); }
+      await setDoc(settingsDoc(uid), draft, { merge: true });
+      if (password) {
+        await updatePassword(auth.currentUser, password);
+        setPassword("");
+      }
       open("Saved", <p>Your settings were saved.</p>);
-    } catch (x) {
-      open("Couldn't save", <p>{x.code === "auth/requires-recent-login" ? "To change your password, sign out, sign in again and retry." : x.message}</p>);
+    } catch (error) {
+      open("Couldn't save", <p>{error.code === "auth/requires-recent-login" ? "To change your password, sign out, sign in again and retry." : authErrorMessage(error)}</p>);
     }
   };
-  const set = (k, v) => setDraft({ ...draft, [k]: v });
-  const backup = () => {
-    const data = { settings, envelopes: d.rows.map(({ id, name, pct, color, createdAt }) => ({ id, name, pct, color, createdAt })), income: d.income, expenses: d.expenses, transfers: d.transfers };
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-    a.download = `cash-capsule-backup-${today()}.json`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+
+  const downloadBackup = () => {
+    // Keep only the stored envelope fields, not the calculated totals
+    const envelopes = budget.rows.map(({ id, name, pct, color, createdAt }) => ({ id, name, pct, color, createdAt }));
+    const data = { settings, envelopes, income: budget.income, expenses: budget.expenses, transfers: budget.transfers };
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+    link.download = `cash-capsule-backup-${today()}.json`;
+    link.click();
+    URL.revokeObjectURL(link.href);
   };
-  const verify = async () => {
-    try { await sendEmailVerification(auth.currentUser); open("Email sent", <p>Check your inbox for the verification link.</p>); }
-    catch (x) { open("Couldn't send", <p>{clean(x)}</p>); }
+
+  const verifyEmail = async () => {
+    try {
+      await sendEmailVerification(auth.currentUser);
+      open("Email sent", <p>Check your inbox for the verification link.</p>);
+    } catch (error) {
+      open("Couldn't send", <p>{authErrorMessage(error)}</p>);
+    }
   };
+
   const confirmField = { k: "confirm", label: "Type DELETE to confirm" };
-  const reset = () => open("Reset all data", <FormBody fields={[confirmField]} submitLabel="Reset" onSubmit={async v => { mustType(v); await wipeData(uid); }} />);
-  const remove = () => open("Delete account", <FormBody fields={[{ k: "password", label: "Your password", type: "password" }, confirmField]} submitLabel="Delete account"
-    onSubmit={async v => {
-      mustType(v);
-      await reauthenticateWithCredential(auth.currentUser, EmailAuthProvider.credential(user.email, v.password));
+
+  const resetData = () => open("Reset all data", <FormBody fields={[confirmField]} submitLabel="Reset" onSubmit={async values => {
+    requireDeleteConfirmation(values);
+    await wipeData(uid);
+  }} />);
+
+  const deleteAccount = () => open("Delete account", <FormBody fields={[{ k: "password", label: "Your password", type: "password" }, confirmField]} submitLabel="Delete account"
+    onSubmit={async values => {
+      requireDeleteConfirmation(values);
+      await reauthenticateWithCredential(auth.currentUser, EmailAuthProvider.credential(user.email, values.password));
       await wipeData(uid);
-      await fs.deleteDoc(doc(db, "users", uid, "meta", "settings"));
+      await fs.deleteDoc(settingsDoc(uid));
       await deleteUser(auth.currentUser);
     }} />);
+
   return (<>
     <Head title="Settings" />
     <section className="sect"><h3>Profile and appearance</h3>
-      <label className="f">Profile name<input maxLength={40} value={draft.name} onChange={e => set("name", e.target.value)} /></label>
-      <label className="f">Theme<select value={draft.theme} onChange={e => set("theme", e.target.value)}>
+      <label className="f">Profile name<input maxLength={40} value={draft.name} onChange={e => update("name", e.target.value)} /></label>
+      <label className="f">Theme<select value={draft.theme} onChange={e => update("theme", e.target.value)}>
         <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label></section>
     <section className="sect"><h3>Budgeting</h3>
       <label className="f">Budget month starts on day
-        <select value={draft.startDay} onChange={e => set("startDay", +e.target.value)}>
+        <select value={draft.startDay} onChange={e => update("startDay", +e.target.value)}>
           {Array.from({ length: 28 }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}</select></label>
       <label className="f">Low balance alert
-        <select value={draft.lowPct} onChange={e => set("lowPct", +e.target.value)}>
+        <select value={draft.lowPct} onChange={e => update("lowPct", +e.target.value)}>
           <option value={0}>Off</option>{[10, 20, 30, 50].map(n => <option key={n} value={n}>Below {n}%</option>)}</select></label></section>
     <section className="sect"><h3>Currency</h3>
       <label className="f">Display currency (amounts are not converted)
-        <select value={draft.currency} onChange={e => set("currency", e.target.value)}>
-          {Object.entries(CURRENCIES).map(([c, n]) => <option key={c} value={c}>{c}: {n}</option>)}
+        <select value={draft.currency} onChange={e => update("currency", e.target.value)}>
+          {Object.entries(CURRENCIES).map(([code, label]) => <option key={code} value={code}>{code}: {label}</option>)}
         </select></label></section>
     <section className="sect"><h3>Dashboard preferences</h3>
-      <label className="pref">Show spending chart<input type="checkbox" checked={draft.showChart} onChange={e => set("showChart", e.target.checked)} /></label>
-      <label className="pref">Show recent expenses<input type="checkbox" checked={draft.showRecent} onChange={e => set("showRecent", e.target.checked)} /></label>
-      <label className="pref">Roll leftovers into next month<input type="checkbox" checked={draft.rollover} onChange={e => set("rollover", e.target.checked)} /></label></section>
+      <label className="pref">Show spending chart<input type="checkbox" checked={draft.showChart} onChange={e => update("showChart", e.target.checked)} /></label>
+      <label className="pref">Show recent expenses<input type="checkbox" checked={draft.showRecent} onChange={e => update("showRecent", e.target.checked)} /></label>
+      <label className="pref">Roll leftovers into next month<input type="checkbox" checked={draft.rollover} onChange={e => update("rollover", e.target.checked)} /></label></section>
     <section className="sect"><h3>Side panel order</h3>
       {draft.nav.map((k, i) => <div className="pref" key={k}><span>{NAV[k]}</span>
         <span className="row"><button className="btn sm" disabled={i === 0} onClick={() => move(i, -1)}>Up</button><button className="btn sm" disabled={i === draft.nav.length - 1} onClick={() => move(i, 1)}>Down</button></span></div>)}
-      <button className="btn sm" style={{ marginTop: 10 }} onClick={() => set("nav", DEFAULT_NAV)}>Reset order</button></section>
+      <button className="btn sm" style={{ marginTop: 10 }} onClick={() => update("nav", DEFAULT_NAV)}>Reset order</button></section>
     <section className="sect"><h3>Account</h3>
       <p className="mute">{user.email}</p>
       <label className="f">New password (leave blank to keep)
-        <input type="password" autoComplete="new-password" minLength={6} value={pw} onChange={e => setPw(e.target.value)} /></label>
-      {user.emailVerified ? <p className="mute">Email verified</p> : <button className="btn sm" onClick={verify}>Verify email</button>}</section>
+        <input type="password" autoComplete="new-password" minLength={6} value={password} onChange={e => setPassword(e.target.value)} /></label>
+      {user.emailVerified ? <p className="mute">Email verified</p> : <button className="btn sm" onClick={verifyEmail}>Verify email</button>}</section>
     <section className="sect"><h3>Your data</h3>
-      <div className="row"><button className="btn sm" onClick={backup}>Download backup</button>
-        <button className="btn sm bad" onClick={reset}>Reset data</button>
-        <button className="btn sm bad" onClick={remove}>Delete account</button></div>
+      <div className="row"><button className="btn sm" onClick={downloadBackup}>Download backup</button>
+        <button className="btn sm bad" onClick={resetData}>Reset data</button>
+        <button className="btn sm bad" onClick={deleteAccount}>Delete account</button></div>
       <Restore /></section>
     <div className="savebar"><button className="btn pri" onClick={save}>Save changes</button></div>
   </>);
 }
 
 export default function App() {
+  // undefined while Firebase is still checking, null when signed out
   const [user, setUser] = useState(undefined);
   useEffect(() => onAuthStateChanged(auth, setUser), []);
   if (user === undefined) return <div className="center mute">Loading…</div>;
